@@ -11,6 +11,7 @@ class Match:
     box: tuple
     scale: float
     score: float
+    detail: object = None  # Visible duration and resolution, when the recorder supplies them.
 
     @property
     def center(self):
@@ -25,17 +26,25 @@ def crop(frame, box):
     return frame[y:b, x:r], (x, y)
 
 
+def play_button_mask(image):
+    blue, green, red = cv2.split(image.astype(np.int16))
+    return ((blue > 145) & (green > 78) & (green-red > 18) & (blue-red > 55) & (blue >= green-15)).astype(np.uint8)
+
+
 class VisualLocator:
-    def __init__(self, assets, check=lambda: None, recording_region=None):
+    provider = 'mumu'
+
+    def __init__(self, assets, check=lambda: None, recording_region=None, game_region=None):
         with np.load(assets) as data:
             self.assets = {k: data[k] for k in data.files}
         self.check = check
         self.recording_region = recording_region
+        self.game_region = game_region
 
     def find(self, frame, name, region=None, scale=None, threshold=.82):
         """Coarse multiscale search followed by local full-resolution refinement."""
         self.check()
-        source, origin = crop(frame, region or (0, 0, frame.shape[1], frame.shape[0]))
+        source, origin = crop(frame, region or self.game_region or (0, 0, frame.shape[1], frame.shape[0]))
         if not source.size:
             return None
         gray = cv2.cvtColor(source, cv2.COLOR_BGR2GRAY)
@@ -93,17 +102,18 @@ class VisualLocator:
             region = (r-48*s, b+3*s, r, b+34*s)
         return self._macro_in_region(frame, region, s)
 
-    def macro_rows(self, frame):
+    def macro_rows(self, frame, origin=(0, 0)):
         """Return fully visible playable rows; never treat a stop square as play."""
         if self.recording_region is None:
             raise RuntimeError('请打开 MuMu 操作录制窗口，再识别录制名称')
         x, y, r, b = self.recording_region
+        x, r = x-origin[0], r-origin[0]
+        y, b = y-origin[1], b-origin[1]
         s = (r-x)/400
         image, (ox, oy) = crop(frame, (r-65*s, y+25*s, r-4*s, b-4*s))
         if not image.size:
             return []
-        blue, green, red = cv2.split(image.astype(np.int16))
-        mask = ((blue>150)&(green>90)&(red<120)&(green-red>70)&(blue-red>100)).astype(np.uint8)
+        mask = play_button_mask(image)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         rows = []
         for contour in contours:
@@ -116,8 +126,25 @@ class VisualLocator:
             match = self._macro_in_region(frame, (ox+bx-3*s, oy+by-3*s, ox+bx+bw+3*s, oy+by+bh+3*s), s)
             if match:
                 title, _ = crop(frame, (x+12*s, cy-13*s, r-190*s, cy+2*s))
+                detail, _ = crop(frame, (x+12*s, cy+2*s, r-190*s, cy+12*s))
+                match.detail = detail.copy()
                 rows.append((match, title.copy()))
         return sorted(rows, key=lambda row: row[0].center[1])
+
+    def light_list_fits(self, frame, rows):
+        """A complete, unscrolled light list has regularly spaced rows followed by empty white space."""
+        if self.provider != 'mumu' or not rows or not self.recording_region:
+            return False
+        x,y,r,b = self.recording_region
+        s = (r-x)/400
+        for i,(match,_) in enumerate(rows):
+            if abs(match.center[1] - (y+(42+36*i)*s)) > 5*s:
+                return False
+        end = rows[-1][0].center[1] + round(20*s)
+        blank, _ = crop(frame,(x+10*s,end,r-2*s,b-4*s))
+        if blank.shape[0] < 36*s or not blank.size or self.scrollbar(frame):
+            return False
+        return bool(np.all(blank[::2,::2] > 235))
 
     def scrollbar(self, frame):
         """Visible MuMu scrollbar thumb, used to reject ineffective scrolling."""
@@ -130,6 +157,12 @@ class VisualLocator:
             return None
         pixels = np.median(strip,axis=1)
         neutral = (pixels.max(axis=1)-pixels.min(axis=1)<12) & (pixels.mean(axis=1)>75) & (pixels.mean(axis=1)<150)
+        side, _ = crop(frame,(r-9*s,y+25*s,r-7*s,b-3*s))
+        if side.size and side.shape[0] == strip.shape[0]:
+            # The light theme draws a translucent gray thumb over the row background.
+            background = np.median(side,axis=(1,2))
+            diff = background-pixels.mean(axis=1)
+            neutral |= (background>180) & (diff>12) & (diff<85)
         edges = np.diff(np.r_[False,neutral,False].astype(int))
         runs = [(a+oy,z+oy) for a,z in zip(np.where(edges==1)[0],np.where(edges==-1)[0]) if z-a>12*s]
         return (*max(runs,key=lambda p:p[1]-p[0]),y+32*s,b-8*s,s) if runs else None
@@ -140,8 +173,7 @@ class VisualLocator:
         image, (ox, oy) = crop(frame, region)
         if not image.size:
             return None
-        blue, green, red = cv2.split(image.astype(np.int16))
-        mask = ((blue>150)&(green>90)&(red<120)&(green-red>70)&(blue-red>100)).astype(np.uint8)
+        mask = play_button_mask(image)
         contours, _ = cv2.findContours(mask, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
         found = []
         for contour in contours:
@@ -155,7 +187,13 @@ class VisualLocator:
                 found.append(matched)
                 continue
             button = image[by:by+bh, bx:bx+bw]
-            white = ((button.min(axis=2)>205)&(button.max(axis=2)-button.min(axis=2)<65)).astype(np.uint8)
+            # The red channel separates the white glyph from either shade of blue,
+            # including antialiased pixels in a small or scaled button.
+            red = button[:,:,2]
+            white = (red > (255 + float(np.median(red)))*.5).astype(np.uint8)
+            border = max(1, round(bh*.10))
+            white[:border] = white[-border:] = 0
+            white[:,:border] = white[:,-border:] = 0
             arrows, _ = cv2.findContours(white, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
             for arrow in arrows:
                 if cv2.contourArea(arrow) < max(2, bw*bh*.04):
@@ -172,6 +210,65 @@ class VisualLocator:
                     continue
                 found.append(Match((ox+bx,oy+by,ox+bx+bw,oy+by+bh),s,1.))
         return min(found,key=lambda m:m.center[1]) if len(found)==1 else None
+
+
+class LDPlayerLocator(VisualLocator):
+    """LDPlayer 14's recording table, with an outlined play icon in the action column."""
+    provider = 'ldplayer'
+
+    def __init__(self, assets, check, recording_region, game_region, scale):
+        super().__init__(assets, check, recording_region, game_region)
+        self.scale = scale
+        template = cv2.cvtColor(self.assets['ld_play'], cv2.COLOR_BGR2GRAY)
+        self.play_icon = cv2.resize(template, None, fx=scale, fy=scale, interpolation=cv2.INTER_LINEAR)
+
+    def macro_rows(self, frame, origin=(0, 0)):
+        self.check()
+        x, y, right, bottom = self.recording_region
+        x, right = x-origin[0], right-origin[0]
+        y, bottom = y-origin[1], bottom-origin[1]
+        s = self.scale
+        image, (ox, oy) = crop(frame, (right-151*s, y+127*s, right-91*s, bottom))
+        h,w = self.play_icon.shape
+        if image.shape[0] < h or image.shape[1] < w:
+            return []
+        scores = cv2.matchTemplate(cv2.cvtColor(image, cv2.COLOR_BGR2GRAY), self.play_icon, cv2.TM_CCOEFF_NORMED)
+        rows = []
+        while True:
+            _, score, _, (px,py) = cv2.minMaxLoc(scores)
+            if score < .84:
+                break
+            scores[max(0, py-h):py+h+1] = -1
+            left, top = ox+px, oy+py
+            match = Match((left,top,left+w,top+h), s, score)
+            cy = match.center[1]
+            if cy-11*s < max(0,y+127*s) or cy+11*s >= min(frame.shape[0],bottom):
+                continue
+            title, _ = crop(frame, (x+12*s, cy-10*s, x+(right-x)*.350, cy+11*s))
+            if title.size and title.max() > 170:
+                rows.append((match, title.copy()))
+        return sorted(rows, key=lambda row: row[0].center[1])
+
+    def top_macro(self, frame):
+        rows = self.macro_rows(frame)
+        thumb = self.scrollbar(frame)
+        if thumb and thumb[0] > thumb[2]+4*self.scale:
+            return None
+        if rows and abs(rows[0][0].center[1]-(self.recording_region[1]+152*self.scale)) < 6*self.scale:
+            return rows[0][0]
+        return None
+
+    def scrollbar(self, frame):
+        _, y, r, b = self.recording_region
+        s = self.scale
+        strip, (_,oy) = crop(frame, (r-3*s, y+127*s, r-s, b))
+        if not strip.size:
+            return None
+        levels = np.median(cv2.cvtColor(strip, cv2.COLOR_BGR2GRAY), axis=1)
+        # The LD track is dark gray (39), the thumb is lighter (58).
+        edges = np.diff(np.r_[False, levels > 50, False].astype(int))
+        runs = [(a+oy,z+oy) for a,z in zip(np.where(edges==1)[0],np.where(edges==-1)[0]) if z-a >= 5*s]
+        return (*max(runs,key=lambda pair:pair[1]-pair[0]), oy, b, s) if runs else None
 
 
 class AutoCalibration:
@@ -199,7 +296,7 @@ class AutoCalibration:
         frame, _ = self.capture()
         macro = self.locator.top_macro(frame)
         if not macro:
-            raise RuntimeError('未找到最上面的蓝色播放开关。请打开操作录制列表、滚到顶部，并停止该录制')
+            raise RuntimeError('未找到最上面的播放三角。请打开操作录制列表、滚到顶部，并停止该录制')
         self.wait(.2)
         frame, _ = self.capture()
         again = self.locator.top_macro(frame)
